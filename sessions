@@ -227,9 +227,27 @@ def search_body(path):
             if len(line) <= 500002 and len(line.rstrip(b"\r\n")) <= 500000:
                 msg = line_message(line.decode(errors="replace"))
                 if msg:
-                    parts.append(msg[1].lower())
+                    parts.append(msg)
     # Shell arguments cannot contain NUL, so phrases cannot span messages.
-    return "\0".join(parts)
+    return "\0".join(text.lower() for _, text in parts), json.dumps(parts)
+
+
+def first_snippet(parts, terms):
+    fallback = ""
+    for role, text in parts:
+        low = text.lower()
+        offsets = [low.find(term) for term in terms]
+        found = [offset for offset in offsets if offset >= 0]
+        if not found:
+            continue
+        start = max(0, min(found) - 24)
+        excerpt = one_line(text[start:start + 160], 100)
+        prefix = "you:" if role == "user" else "ai:"
+        snippet = f"{prefix} {'…' if start else ''}{excerpt}"
+        if len(found) == len(terms):
+            return snippet
+        fallback = fallback or snippet
+    return fallback
 
 
 def search_local(words, include_scripted):
@@ -239,13 +257,13 @@ def search_local(words, include_scripted):
 
     import sqlite3
 
-    path = os.path.join(os.path.dirname(CACHE), "chat-v1.sqlite3")
+    path = os.path.join(os.path.dirname(CACHE), "chat-v2.sqlite3")
     os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
     db = sqlite3.connect(path, timeout=60)
     try:
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS chat "
-                       "(path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, body TEXT)")
+                       "(path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, body TEXT, messages TEXT)")
             indexed = {p: (mtime, size) for p, mtime, size in
                        db.execute("SELECT path, mtime, size FROM chat")}
             for row in rows:
@@ -256,12 +274,12 @@ def search_local(words, include_scripted):
                     key = (st.st_mtime_ns, st.st_size)
                     if previous == key:
                         continue
-                    body = search_body(p)
+                    body, parts = search_body(p)
                 except OSError:
                     if previous is not None:
                         db.execute("DELETE FROM chat WHERE path = ?", (p,))
                     continue
-                db.execute("INSERT OR REPLACE INTO chat VALUES (?, ?, ?, ?)", (p, *key, body))
+                db.execute("INSERT OR REPLACE INTO chat VALUES (?, ?, ?, ?, ?)", (p, *key, body, parts))
             for p in indexed:
                 if not os.path.exists(p):
                     db.execute("DELETE FROM chat WHERE path = ?", (p,))
@@ -274,6 +292,11 @@ def search_local(words, include_scripted):
                 hits.intersection_update(p for p, in matches)
                 if not hits:
                     break
+            terms = [word.lower() for word in words]
+            for row in rows:
+                if row["path"] in hits:
+                    parts, = db.execute("SELECT messages FROM chat WHERE path = ?", (row["path"],)).fetchone()
+                    row["snippet"] = first_snippet(json.loads(parts), terms)
     finally:
         db.close()
     return [row for row in rows if row["path"] in hits]
@@ -391,7 +414,10 @@ def main(argv):
     lines = []
     for n, r in enumerate(rows):
         by_key[str(n)] = r
-        lines.append("%s\t%d\t%s\t%s" % (display(r), n, r["machine"], r["path"]))
+        label = display(r)
+        if r.get("snippet"):
+            label += "\n  " + r["snippet"]
+        lines.append("%s\t%d\t%s\t%s" % (label, n, r["machine"], r["path"]))
     counts = "%d sessions · %s %d · %s %s" % (
         len(rows), this_machine(), len(mine), other_machine(),
         len(theirs) if theirs is not None else "unreachable")
@@ -402,11 +428,11 @@ def main(argv):
     import subprocess
 
     fzf = subprocess.run(
-        [tool("fzf"), "--ansi", "--scheme=history", "--delimiter=\t", "--with-nth=1",
+        [tool("fzf"), "--ansi", "--read0", "--scheme=history", "--delimiter=\t", "--with-nth=1",
          "--layout=reverse", "--info=inline-right", "--header", header, "--header-first",
          "--prompt", "session> ", "--preview", preview_cmd,
          "--preview-window", "down,45%,wrap", "--bind", "ctrl-/:toggle-preview"],
-        input="\n".join(lines), capture_output=False, stdout=subprocess.PIPE, text=True)
+        input="\0".join(lines), capture_output=False, stdout=subprocess.PIPE, text=True)
     choice = fzf.stdout.strip()
     if fzf.returncode != 0 or not choice:
         return
