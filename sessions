@@ -1,0 +1,417 @@
+#!/opt/homebrew/bin/python3
+"""Pick a Claude Code or Codex session from either Mac and resume it on the machine it lives on.
+
+  sessions              every session on both Macs, newest first; type to filter titles/folders
+  sessions WORDS...     only sessions whose transcript contains every word (case-insensitive)
+  sessions --all        also show scripted runs (claude -p, codex exec, subagents)
+
+Keys: enter resumes, ctrl-/ toggles the preview. Same script on the mini and the MacBook.
+"""
+import json
+import os
+import re
+import shlex
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+SSH_HOST = {"mini": "desktop-ssh", "macbook": "macbook"}
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=auto",
+            "-o", "ControlPath=~/.ssh/cm-sessions-%r@%h:%p", "-o", "ControlPersist=15m"]
+REMOTE_SELF = ".local/bin/sessions"
+CACHE = os.path.join(HOME, ".cache", "sessions", "index.json")
+CLAUDE_GLOB = (os.path.join(HOME, ".claude", "projects"), 2)
+CODEX_GLOB = (os.path.join(HOME, ".codex", "sessions"), 4)
+CHAT_MARKERS = ('"type":"user"', '"type":"assistant"', '"type":"message"')
+INJECTED = ("<", "# AGENTS.md", "Caveat:", "[Request interrupted")
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+def this_machine():
+    return "mini" if os.uname().nodename.lower().startswith("desktop-ssh") else "macbook"
+
+
+def other_machine():
+    return "macbook" if this_machine() == "mini" else "mini"
+
+
+def tool(name):
+    for d in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"):
+        if os.path.exists(os.path.join(d, name)):
+            return os.path.join(d, name)
+    return name
+
+
+# ---------- reading session files ----------
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(c.get("text", "") for c in content
+                         if isinstance(c, dict) and c.get("type") in ("text", "input_text", "output_text"))
+    return ""
+
+
+def clean_prompt(text):
+    text = (text or "").strip()
+    if text.startswith("<command-name>"):  # Claude slash command: keep "/goal do X", drop bare "/model"
+        name = re.search(r"<command-name>(.*?)</command-name>", text, re.S)
+        args = re.search(r"<command-args>(.*?)</command-args>", text, re.S)
+        if name and args and args.group(1).strip():
+            return "%s %s" % (name.group(1).strip(), args.group(1).strip())
+        return None
+    return None if not text or text.startswith(INJECTED) else text
+
+
+def session_files():
+    for (root, depth), agent in ((CLAUDE_GLOB, "claude"), (CODEX_GLOB, "codex")):
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            if dirpath[len(root):].count(os.sep) >= depth - 1:
+                dirnames[:] = []
+            for name in filenames:
+                if name.endswith(".jsonl"):
+                    yield agent, os.path.join(dirpath, name)
+
+
+def parse_claude(path):
+    rec = {"id": os.path.basename(path)[:-6], "cwd": None, "custom": None, "ai": None,
+           "prompt": None, "scripted": False}
+    with open(path, errors="replace") as f:
+        for line in f:
+            if '"custom-title"' in line or '"ai-title"' in line:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") == "custom-title":
+                    rec["custom"] = d.get("customTitle")
+                elif d.get("type") == "ai-title":
+                    rec["ai"] = d.get("aiTitle")
+            elif rec["prompt"] is None and '"user"' in line:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") != "user" or d.get("isSidechain") or d.get("isMeta"):
+                    continue
+                rec["cwd"] = rec["cwd"] or d.get("cwd")
+                rec["scripted"] = rec["scripted"] or d.get("entrypoint") == "sdk-cli"
+                rec["prompt"] = clean_prompt(text_of((d.get("message") or {}).get("content")))
+    return rec
+
+
+def parse_codex(path):
+    m = re.search("(%s)\\.jsonl$" % UUID, path)
+    rec = {"id": m.group(1) if m else None, "cwd": None, "custom": None, "ai": None,
+           "prompt": None, "scripted": False}
+    with open(path, errors="replace") as f:
+        for i, line in enumerate(f):
+            if rec["prompt"] is not None and rec["cwd"]:
+                break
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            p = d["payload"] if isinstance(d.get("payload"), dict) else d
+            if d.get("type") == "session_meta" or (i == 0 and "instructions" in d):
+                rec["id"] = p.get("id") or rec["id"]
+                rec["cwd"] = p.get("cwd") or rec["cwd"]
+                src = p.get("source")
+                rec["scripted"] = src == "exec" or isinstance(src, dict)
+            elif d.get("type") == "turn_context":
+                rec["cwd"] = rec["cwd"] or p.get("cwd")
+            elif rec["prompt"] is None and p.get("type") in ("message", "user_message") \
+                    and p.get("role", "user") == "user":
+                text = p.get("message") if p.get("type") == "user_message" else text_of(p.get("content"))
+                cwd = re.search(r"<cwd>(.*?)</cwd>", text or "")
+                if cwd:
+                    rec["cwd"] = rec["cwd"] or cwd.group(1)
+                rec["prompt"] = clean_prompt(text)
+    return rec
+
+
+def codex_thread_names():
+    names = {}
+    try:
+        with open(os.path.join(HOME, ".codex", "session_index.jsonl"), errors="replace") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("thread_name"):
+                    names[d.get("id")] = d["thread_name"]
+    except OSError:
+        pass
+    return names
+
+
+def list_local(include_scripted):
+    try:
+        with open(CACHE) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    fresh, rows = {}, []
+    names = codex_thread_names()
+    machine = this_machine()
+    for agent, path in session_files():
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        key = [st.st_mtime, st.st_size]
+        hit = cache.get(path)
+        if hit and hit[0] == key:
+            rec = hit[1]
+        else:
+            try:
+                rec = parse_claude(path) if agent == "claude" else parse_codex(path)
+            except OSError:
+                continue
+        fresh[path] = [key, rec]
+        if not rec["prompt"] or not rec["id"] or (rec["scripted"] and not include_scripted):
+            continue
+        title = rec["custom"] or names.get(rec["id"]) or rec["ai"] or rec["prompt"]
+        rows.append({"machine": machine, "agent": agent, "id": rec["id"], "cwd": rec["cwd"] or "",
+                     "title": title, "mtime": st.st_mtime, "path": path})
+    if fresh != cache:
+        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+        tmp = CACHE + ".%d.tmp" % os.getpid()
+        with open(tmp, "w") as f:
+            f.write(json.dumps(fresh))
+        os.replace(tmp, CACHE)
+    return rows
+
+
+def line_message(line):
+    """(role, text) if this JSONL line is a user/assistant chat message, minus injected context."""
+    if not any(t in line for t in CHAT_MARKERS) \
+            or '"tool_result"' in line:
+        return None
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return None
+    if d.get("type") in ("user", "assistant") and isinstance(d.get("message"), dict):
+        if d.get("isSidechain") or d.get("isMeta"):
+            return None
+        role, text = d["type"], text_of(d["message"].get("content"))
+    else:
+        p = d["payload"] if isinstance(d.get("payload"), dict) else d
+        if p.get("type") != "message" or p.get("role") not in ("user", "assistant"):
+            return None
+        role, text = p["role"], text_of(p.get("content"))
+    text = re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S)
+    if role == "user" and not clean_prompt(text):
+        return None
+    return role, text
+
+
+def messages(path):
+    with open(path, errors="replace") as f:
+        for line in f:
+            m = line_message(line)
+            if m:
+                yield m
+
+
+def search_body(path):
+    parts = []
+    with open(path, "rb") as f:
+        for line in f:
+            # Keep the same 500,000-byte line limit as the transcript search.
+            if len(line) <= 500002 and len(line.rstrip(b"\r\n")) <= 500000:
+                msg = line_message(line.decode(errors="replace"))
+                if msg:
+                    parts.append(msg[1].lower())
+    # Shell arguments cannot contain NUL, so phrases cannot span messages.
+    return "\0".join(parts)
+
+
+def search_local(words, include_scripted):
+    rows = list_local(include_scripted)
+    if not words or not rows:
+        return rows
+
+    import sqlite3
+
+    path = os.path.join(os.path.dirname(CACHE), "chat-v1.sqlite3")
+    os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+    db = sqlite3.connect(path, timeout=60)
+    try:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS chat "
+                       "(path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, body TEXT)")
+            indexed = {p: (mtime, size) for p, mtime, size in
+                       db.execute("SELECT path, mtime, size FROM chat")}
+            for row in rows:
+                p = row["path"]
+                previous = indexed.pop(p, None)
+                try:
+                    st = os.stat(p)
+                    key = (st.st_mtime_ns, st.st_size)
+                    if previous == key:
+                        continue
+                    body = search_body(p)
+                except OSError:
+                    if previous is not None:
+                        db.execute("DELETE FROM chat WHERE path = ?", (p,))
+                    continue
+                db.execute("INSERT OR REPLACE INTO chat VALUES (?, ?, ?, ?)", (p, *key, body))
+            for p in indexed:
+                if not os.path.exists(p):
+                    db.execute("DELETE FROM chat WHERE path = ?", (p,))
+            hits = {row["path"] for row in rows}
+            # Keep each statement below SQLite's expression-depth and parameter limits.
+            for start in range(0, len(words), 100):
+                terms = [w.lower() for w in words[start:start + 100]]
+                predicate = " AND ".join("instr(body, ?) > 0" for _ in terms)
+                matches = db.execute("SELECT path FROM chat WHERE " + predicate, terms)
+                hits.intersection_update(p for p, in matches)
+                if not hits:
+                    break
+    finally:
+        db.close()
+    return [row for row in rows if row["path"] in hits]
+
+
+# ---------- preview ----------
+
+
+def one_line(text, width):
+    text = " ".join(text.split())
+    return text if len(text) <= width else text[:width - 1] + "…"
+
+
+def preview(path, words):
+    lower = [w.lower() for w in words]
+    prompts, matches = [], []
+    for role, text in messages(path):
+        if role == "user" and clean_prompt(text) and len(prompts) < 40:
+            prompts.append(text)
+        low = text.lower()
+        if lower and len(matches) < 8 and all(w in low for w in lower):
+            i = max(0, low.find(lower[0]) - 90)
+            matches.append((role, ("…" if i else "") + text[i:i + 260]))
+    if matches:
+        print("\033[1mMatches\033[0m")
+        for role, snippet in matches:
+            print("\033[33m%s\033[0m %s\n" % ("you:" if role == "user" else "ai: ", one_line(snippet, 260)))
+    print("\033[1mYour prompts\033[0m (%d shown)" % len(prompts))
+    for n, text in enumerate(prompts, 1):
+        print("\033[2m%2d.\033[0m %s" % (n, one_line(text, 220)))
+
+
+# ---------- picker ----------
+
+def short_dir(cwd):
+    d = cwd.replace(HOME, "~", 1) if cwd else "?"
+    return d if len(d) <= 26 else "…" + d[-25:]
+
+
+def display(row):
+    t = time.localtime(row["mtime"])
+    fmt = "%b %d %H:%M" if t.tm_year == time.localtime().tm_year else "%Y %b %d"
+    mcol = "36" if row["machine"] == "mini" else "35"
+    acol = "33" if row["agent"] == "claude" else "32"
+    title = " ".join(str(row["title"]).split())[:300]
+    return "\033[2m%-12s\033[0m \033[%sm%-7s\033[0m \033[%sm%-6s\033[0m \033[2m%-26s\033[0m %s" % (
+        time.strftime(fmt, t), mcol, row["machine"], acol, row["agent"], short_dir(row["cwd"]), title)
+
+
+def remote(machine, args, tty=False):
+    return ["ssh"] + (["-t"] if tty else []) + SSH_OPTS + [SSH_HOST[machine], " ".join(shlex.quote(a) for a in args)]
+
+
+def gather(words, include_scripted):
+    import subprocess
+
+    args = [REMOTE_SELF, "--list-local"] + (["--all"] if include_scripted else []) + words
+    with subprocess.Popen(remote(other_machine(), args), stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True) as proc:
+        deadline = time.monotonic() + 60
+        try:
+            mine = search_local(words, include_scripted)
+            out, _ = proc.communicate(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            return mine, None
+        except BaseException:
+            proc.kill()
+            raise
+    theirs = None
+    if proc.returncode == 0:
+        theirs = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    return mine, theirs
+
+
+def resume(row):
+    cmd = ["claude", "--resume", row["id"]] if row["agent"] == "claude" else ["codex", "resume", row["id"]]
+    print("Resuming \033[1m%s\033[0m on %s…" % (one_line(str(row["title"]), 80), row["machine"]), file=sys.stderr)
+    if row["machine"] == this_machine():
+        if row["cwd"] and os.path.isdir(row["cwd"]):
+            os.chdir(row["cwd"])
+        os.execvp(cmd[0], cmd)
+    cd = "cd %s 2>/dev/null || cd ~" % shlex.quote(row["cwd"]) if row["cwd"] else "cd ~"
+    # -i so PATH matches a normal terminal (a plain login shell finds an old ~/.local/bin/codex and no claude).
+    script = "%s; exec zsh -lic %s" % (cd, shlex.quote(" ".join(shlex.quote(c) for c in cmd)))
+    os.execvp("ssh", ["ssh", "-t"] + SSH_OPTS[:4] + [SSH_HOST[row["machine"]], script])
+
+
+def main(argv):
+    include_scripted = "--all" in argv
+    argv = [a for a in argv if a != "--all"]
+    if argv[:1] == ["--list-local"]:
+        words = argv[1:]
+        for r in search_local(words, include_scripted):
+            print(json.dumps(r))
+        return
+    if argv[:1] == ["--preview"]:
+        machine, path, words = argv[1], argv[2], argv[3:]
+        if machine != this_machine():
+            os.execvp("ssh", remote(machine, [REMOTE_SELF, "--preview", machine, path] + words))
+        preview(path, words)
+        return
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return
+
+    words = argv
+    mine, theirs = gather(words, include_scripted)
+    rows = sorted(mine + (theirs or []), key=lambda r: r["mtime"], reverse=True)
+    if not rows:
+        print("No sessions found%s." % (" containing " + " ".join(words) if words else ""), file=sys.stderr)
+        sys.exit(1)
+    by_key = {}
+    lines = []
+    for n, r in enumerate(rows):
+        by_key[str(n)] = r
+        lines.append("%s\t%d\t%s\t%s" % (display(r), n, r["machine"], r["path"]))
+    counts = "%d sessions · %s %d · %s %s" % (
+        len(rows), this_machine(), len(mine), other_machine(),
+        len(theirs) if theirs is not None else "unreachable")
+    header = counts + (" · containing: " + " ".join(words) if words else "") + \
+        "\nenter: resume · ctrl-/: preview · esc: quit"
+    self_path = shlex.quote(os.path.abspath(__file__))
+    preview_cmd = "%s --preview {3} {4} %s" % (self_path, " ".join(shlex.quote(w) for w in words))
+    import subprocess
+
+    fzf = subprocess.run(
+        [tool("fzf"), "--ansi", "--scheme=history", "--delimiter=\t", "--with-nth=1",
+         "--layout=reverse", "--info=inline-right", "--header", header, "--header-first",
+         "--prompt", "session> ", "--preview", preview_cmd,
+         "--preview-window", "down,45%,wrap", "--bind", "ctrl-/:toggle-preview"],
+        input="\n".join(lines), capture_output=False, stdout=subprocess.PIPE, text=True)
+    choice = fzf.stdout.strip()
+    if fzf.returncode != 0 or not choice:
+        return
+    resume(by_key[choice.split("\t")[1]])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
