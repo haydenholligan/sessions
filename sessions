@@ -459,7 +459,7 @@ def main(argv):
          "--layout=reverse", "--info=inline-right", "--header", header, "--header-first",
          "--prompt", "Filter › ", "--preview", preview_cmd,
          "--footer", "Enter resume   Ctrl-/ preview   Esc quit",
-         "--preview-window", "hidden,down,45%,wrap", "--bind", "ctrl-/:toggle-preview"],
+         "--preview-window", "down,45%,wrap", "--bind", "ctrl-/:toggle-preview"],
         input="\0".join(lines), capture_output=False, stdout=subprocess.PIPE, text=True)
     choice = fzf.stdout.strip()
     if fzf.returncode != 0 or not choice:
