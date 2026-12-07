@@ -257,6 +257,9 @@ def first_snippet(parts, terms):
         if not found:
             continue
         start = max(0, min(found) - 24)
+        if start and not text[start - 1].isspace():
+            boundary = re.search(r"\s+", text[start:min(found)])
+            start += boundary.end() if boundary else min(found) - start
         excerpt = one_line(text[start:start + 160], 100)
         prefix = "you:" if role == "user" else "ai:"
         snippet = f"{prefix} {'…' if start else ''}{excerpt}"
@@ -354,14 +357,21 @@ def short_dir(cwd):
     return d if len(d) <= 26 else "…" + d[-25:]
 
 
-def display(row):
+def display(row, width, highlight):
     t = time.localtime(row["mtime"])
     fmt = "%b %d %H:%M" if t.tm_year == time.localtime().tm_year else "%Y %b %d"
-    mcol = "36" if row["machine"] == "mini" else "35"
-    acol = "33" if row["agent"] == "claude" else "32"
-    title = " ".join(str(row["title"]).split())[:300]
-    return "\033[2m%-12s\033[0m \033[%sm%-7s\033[0m \033[%sm%-6s\033[0m \033[2m%-26s\033[0m %s" % (
-        time.strftime(fmt, t), mcol, row["machine"], acol, row["agent"], short_dir(row["cwd"]), title)
+    meta = f'{row["machine"]} · {row["agent"]} · active {time.strftime(fmt, t)}'
+    if row["cwd"] and row["cwd"] != HOME:
+        meta += " · " + short_dir(row["cwd"])
+    title = one_line(row["title"], max(24, min(76, width - len(meta) - 9)))
+    label = f"{title}  \033[2m{meta}\033[0m"
+    if row.get("snippet"):
+        speaker, _, text = row["snippet"].partition(": ")
+        excerpt = one_line(text, max(24, width - 12))
+        if highlight:
+            excerpt = highlight.sub(lambda m: "\033[1m" + m[0] + "\033[0m", excerpt)
+        label += f"\n  \033[2m{speaker}:\033[0m {excerpt}"
+    return label
 
 
 def remote(machine, args, tty=False):
@@ -430,18 +440,16 @@ def main(argv):
         sys.exit(1)
     by_key = {}
     lines = []
+    from shutil import get_terminal_size
+    width = get_terminal_size().columns
+    highlight = re.compile("|".join(re.escape(w) for w in words if w), re.I) if any(words) else None
     for n, r in enumerate(rows):
         by_key[str(n)] = r
-        label = display(r)
-        if r.get("snippet"):
-            label += "\n  " + r["snippet"]
+        label = display(r, width, highlight)
         lines.append("%s\t%d\t%s\t%s" % (label, n, r["machine"], r["path"]))
-    counts = "%d sessions · %s %d · %s %s" % (
-        len(rows), this_machine(), len(mine), other_machine(),
-        len(theirs) if theirs is not None else "unreachable")
-    header = counts + (" · containing: " + " ".join(words) if words else "") + \
-        "\nenter: resume · ctrl-/: preview · esc: quit\n" + \
-        "%-12s %-7s %-6s %-26s %s" % ("Last active", "Machine", "Agent", "Directory", "Session")
+    header = "Matches for “" + " ".join(words) + "”" if words else "Recent sessions"
+    if theirs is None:
+        header += f" · {other_machine()} unreachable"
     self_path = shlex.quote(os.path.abspath(__file__))
     preview_cmd = "%s --preview {3} {4} %s" % (self_path, " ".join(shlex.quote(w) for w in words))
     import subprocess
@@ -449,8 +457,9 @@ def main(argv):
     fzf = subprocess.run(
         [tool("fzf"), "--ansi", "--read0", "--scheme=history", "--delimiter=\t", "--with-nth=1",
          "--layout=reverse", "--info=inline-right", "--header", header, "--header-first",
-         "--prompt", "session> ", "--preview", preview_cmd,
-         "--preview-window", "down,45%,wrap", "--bind", "ctrl-/:toggle-preview"],
+         "--prompt", "Filter › ", "--preview", preview_cmd,
+         "--footer", "Enter resume   Ctrl-/ preview   Esc quit",
+         "--preview-window", "hidden,down,45%,wrap", "--bind", "ctrl-/:toggle-preview"],
         input="\0".join(lines), capture_output=False, stdout=subprocess.PIPE, text=True)
     choice = fzf.stdout.strip()
     if fzf.returncode != 0 or not choice:
