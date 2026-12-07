@@ -211,6 +211,22 @@ def line_message(line):
     return role, text
 
 
+def started_date(path):
+    from datetime import datetime
+
+    with open(path, errors="replace") as f:
+        for line in f:
+            if '"timestamp"' not in line:
+                continue
+            try:
+                stamp = json.loads(line).get("timestamp")
+                if isinstance(stamp, str):
+                    return datetime.fromisoformat(stamp).astimezone().strftime("%b %d, %Y")
+            except ValueError:
+                continue
+    return "unknown"
+
+
 def messages(path):
     with open(path, errors="replace") as f:
         for line in f:
@@ -311,6 +327,8 @@ def one_line(text, width):
 
 
 def preview(path, words):
+    active = time.strftime("%b %d, %Y", time.localtime(os.path.getmtime(path)))
+    print(f"Started {started_date(path)} · Last active {active}\n")
     lower = [w.lower() for w in words]
     prompts, matches = [], []
     for role, text in messages(path):
@@ -422,7 +440,8 @@ def main(argv):
         len(rows), this_machine(), len(mine), other_machine(),
         len(theirs) if theirs is not None else "unreachable")
     header = counts + (" · containing: " + " ".join(words) if words else "") + \
-        "\nenter: resume · ctrl-/: preview · esc: quit"
+        "\nenter: resume · ctrl-/: preview · esc: quit\n" + \
+        "%-12s %-7s %-6s %-26s %s" % ("Last active", "Machine", "Agent", "Directory", "Session")
     self_path = shlex.quote(os.path.abspath(__file__))
     preview_cmd = "%s --preview {3} {4} %s" % (self_path, " ".join(shlex.quote(w) for w in words))
     import subprocess
