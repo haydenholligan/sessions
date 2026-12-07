@@ -1,14 +1,22 @@
 # sessions
 
-Find a Claude Code or Codex conversation from a phrase you remember. Preview the matching messages, then press Enter to resume the session in its original working directory. Search one Mac locally, or include a second Mac over SSH.
+**Type what you remember. Press Enter to pick up where you left off.**
+
+You remember asking whether an accelerometer could measure road vibration. Was that Claude Code or Codex? On your laptop or the Mac at your desk? From any directory:
 
 ```sh
-sessions                   # browse recent sessions
-sessions language transfer # find both words, even across separate messages
-sessions --all bike        # include scripted runs
+sessions accelerometer vibration
 ```
 
-Search is case-insensitive and matches substrings in user and assistant messages. Results are sorted by transcript modification time. Type in the picker to narrow the results, use ↑/↓ to select, Ctrl-/ to toggle the preview, or Esc to exit.
+One picker searches your Claude Code and Codex conversations across projects. Connect a second Mac over SSH and its sessions appear alongside the local ones. Arrow down to recognize the exchange in the preview. Press **Enter** and the original agent opens that same thread, in its project directory, on the Mac where you left it. If that’s the other Mac, `sessions` handles the SSH hop.
+
+## Finding a thread
+
+- **A couple of words are enough.** If you wrote “accelerometer” and the assistant said “vibration” three replies later, the conversation matches. Search covers what you and the assistant said and skips tool output.
+- **Search from either Mac.** Each machine keeps its own index. The device column tells you where a result lives before you open it.
+- **Just browsing?** Run `sessions` on its own for recent conversations, newest first. Use `sessions --all` to include scripted runs.
+
+Type to narrow the result list, use ↑/↓ to select, Ctrl-/ to toggle the preview, or Esc to exit.
 
 ## Install on macOS
 
