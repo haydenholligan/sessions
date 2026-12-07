@@ -352,26 +352,34 @@ def preview(path, words):
 
 # ---------- picker ----------
 
-def short_dir(cwd):
-    d = cwd.replace(HOME, "~", 1) if cwd else "?"
-    return d if len(d) <= 26 else "…" + d[-25:]
+def picker_lines(rows, width):
+    import unicodedata
 
+    # Reserve fzf's pointer, gutter and scrollbar, plus two spaces between fields.
+    title_width = max(1, width - 3 - 11 - 7 - 4)
 
-def display(row, width, highlight):
-    t = time.localtime(row["mtime"])
-    fmt = "%b %d %H:%M" if t.tm_year == time.localtime().tm_year else "%Y %b %d"
-    meta = f'{row["machine"]} · {row["agent"]} · active {time.strftime(fmt, t)}'
-    if row["cwd"] and row["cwd"] != HOME:
-        meta += " · " + short_dir(row["cwd"])
-    title = one_line(row["title"], max(24, min(76, width - len(meta) - 9)))
-    label = f"{title}  \033[2m{meta}\033[0m"
-    if row.get("snippet"):
-        speaker, _, text = row["snippet"].partition(": ")
-        excerpt = one_line(text, max(24, width - 12))
-        if highlight:
-            excerpt = highlight.sub(lambda m: "\033[1m" + m[0] + "\033[0m", excerpt)
-        label += f"\n  \033[2m{speaker}:\033[0m {excerpt}"
-    return label
+    def columns(date, title, device):
+        title = " ".join(title.split())
+        used = 0
+        for i, char in enumerate(title):
+            cells = 0 if unicodedata.category(char) in ("Mn", "Me", "Cf") else (
+                2 if unicodedata.east_asian_width(char) in ("W", "F") else 1)
+            limit = title_width if i == len(title) - 1 else title_width - 1
+            if used + cells > limit:
+                title = title[:i] + "…"
+                used += 1
+                break
+            used += cells
+        return f"{date:<11}  {title}{' ' * (title_width - used)}  {device:>7}"
+
+    lines = [columns("Last active", "Session", "Device")]
+    year = time.localtime().tm_year
+    for n, row in enumerate(rows):
+        t = time.localtime(row["mtime"])
+        date = time.strftime("%b %d" if t.tm_year == year else "%Y %b %d", t)
+        label = columns(date, row["title"], row["machine"])
+        lines.append(f"{label}\t{n}\t{row['machine']}\t{row['path']}")
+    return "\0".join(lines)
 
 
 def remote(machine, args, tty=False):
@@ -415,6 +423,10 @@ def resume(row):
 
 
 def main(argv):
+    if argv[:1] == ["--picker-lines"]:
+        with open(argv[1]) as f:
+            sys.stdout.write(picker_lines(json.load(f), int(os.environ["FZF_COLUMNS"])))
+        return
     include_scripted = "--all" in argv
     argv = [a for a in argv if a != "--all"]
     if argv[:1] == ["--list-local"]:
@@ -438,15 +450,6 @@ def main(argv):
     if not rows:
         print("No sessions found%s." % (" containing " + " ".join(words) if words else ""), file=sys.stderr)
         sys.exit(1)
-    by_key = {}
-    lines = []
-    from shutil import get_terminal_size
-    width = get_terminal_size().columns
-    highlight = re.compile("|".join(re.escape(w) for w in words if w), re.I) if any(words) else None
-    for n, r in enumerate(rows):
-        by_key[str(n)] = r
-        label = display(r, width, highlight)
-        lines.append("%s\t%d\t%s\t%s" % (label, n, r["machine"], r["path"]))
     header = "Matches for “" + " ".join(words) + "”" if words else "Recent sessions"
     if theirs is None:
         header += f" · {other_machine()} unreachable"
@@ -454,17 +457,25 @@ def main(argv):
     preview_cmd = "%s --preview {3} {4} %s" % (self_path, " ".join(shlex.quote(w) for w in words))
     import subprocess
 
-    fzf = subprocess.run(
-        [tool("fzf"), "--ansi", "--read0", "--scheme=history", "--delimiter=\t", "--with-nth=1",
-         "--layout=reverse", "--info=inline-right", "--header", header, "--header-first",
-         "--prompt", "Filter › ", "--preview", preview_cmd,
-         "--footer", "Enter resume   Ctrl-/ preview   Esc quit",
-         "--preview-window", "down,45%,wrap", "--bind", "ctrl-/:toggle-preview"],
-        input="\0".join(lines), capture_output=False, stdout=subprocess.PIPE, text=True)
+    from shutil import get_terminal_size
+    from tempfile import NamedTemporaryFile
+
+    with NamedTemporaryFile(mode="w", prefix="sessions-") as snapshot:
+        json.dump([{k: r[k] for k in ("title", "mtime", "machine", "path")} for r in rows], snapshot)
+        snapshot.flush()
+        fzf = subprocess.run(
+            [tool("fzf"), "--ansi", "--read0", "--scheme=history", "--delimiter=\t", "--with-nth=1",
+             "--header-lines=1", "--id-nth=2", "--track", "--no-hscroll",
+             "--layout=reverse", "--info=inline-right", "--header", header, "--header-first",
+             "--prompt", "Filter › ", "--preview", preview_cmd,
+             "--footer", "Enter resume   Ctrl-/ preview   Esc quit",
+             "--preview-window", "down,45%,wrap", "--bind", "ctrl-/:toggle-preview",
+             "--bind", f"resize:reload-sync({self_path} --picker-lines {shlex.quote(snapshot.name)})"],
+            input=picker_lines(rows, get_terminal_size().columns), capture_output=False, stdout=subprocess.PIPE, text=True)
     choice = fzf.stdout.strip()
     if fzf.returncode != 0 or not choice:
         return
-    resume(by_key[choice.split("\t")[1]])
+    resume(rows[int(choice.split("\t")[1])])
 
 
 if __name__ == "__main__":
