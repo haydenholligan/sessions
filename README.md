@@ -8,6 +8,8 @@ You remember asking whether an accelerometer could measure road vibration. Was t
 sessions accelerometer vibration
 ```
 
+![Two Mac mini sessions matching “accelerometer vibration,” with “Gather bike vibration ideas” selected and its original prompt visible in the preview.](docs/search-results.png)
+
 One picker searches your Claude Code and Codex conversations across projects. Connect a second Mac over SSH and its sessions appear alongside the local ones. Arrow down to recognize the exchange in the preview. Press **Enter** and the original agent opens that same thread, in its project directory, on the Mac where you left it. If that’s the other Mac, `sessions` handles the SSH hop.
 
 ## Finding a thread
