@@ -27,10 +27,16 @@ if not isinstance(config, dict):
     sys.exit(f"Expected a JSON object in {CONFIG}")
 DEVICE = config.get("device", "local")
 PEER = config.get("peer")
+RESUME_COMMAND = config.get("resume_command")
 if not isinstance(DEVICE, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,16}", DEVICE):
     sys.exit(f"Invalid device in {CONFIG}: use 1–16 letters, digits, underscores or hyphens")
 if PEER is not None and (not isinstance(PEER, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", PEER)):
     sys.exit(f"Invalid peer in {CONFIG}: use an SSH host alias")
+if "resume_command" in config and not (
+    isinstance(RESUME_COMMAND, list) and RESUME_COMMAND
+    and all(isinstance(arg, str) and arg and "\x00" not in arg for arg in RESUME_COMMAND)
+):
+    sys.exit(f"Invalid resume_command in {CONFIG}: use a non-empty array of command arguments")
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=auto",
             "-o", "ControlPath=~/.ssh/cm-sessions-%r@%h:%p", "-o", "ControlPersist=15m"]
 REMOTE_SELF = ".local/bin/sessions"
@@ -430,7 +436,12 @@ def resume(row):
     cd = "cd %s 2>/dev/null || cd ~" % shlex.quote(row["cwd"]) if row["cwd"] else "cd ~"
     # Use the remote interactive login environment to locate the agent CLI.
     script = "%s; exec zsh -lic %s" % (cd, shlex.quote(" ".join(shlex.quote(c) for c in cmd)))
-    os.execvp("ssh", ["ssh", "-t"] + SSH_OPTS[:4] + ["--", PEER, script])
+    prefix = RESUME_COMMAND or ["ssh", "-t", *SSH_OPTS[:4], "--", "{peer}"]
+    argv = [PEER if arg == "{peer}" else arg for arg in prefix] + [script]
+    try:
+        os.execvp(argv[0], argv)
+    except OSError as exc:
+        sys.exit(f"Cannot start remote resume command: {exc}")
 
 
 def main(argv):

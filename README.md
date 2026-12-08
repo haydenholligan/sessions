@@ -44,6 +44,16 @@ The default is local search. To search two Macs, install the picker at `~/.local
 
 `device` is the label in the picker. Use distinct labels on the two Macs. `peer` is the **other Mac’s SSH host alias**, as used by `ssh desktop-ssh` or `ssh laptop-ssh`. Test each alias once before using the picker. Remote resume uses the peer’s interactive zsh login environment to locate the agent CLI.
 
+### Resume over Eternal Terminal
+
+Remote sessions open with SSH by default. To use Eternal Terminal, install the ET client on the Mac running the picker, set up an ET server on its peer, and add `resume_command` to the client’s config:
+
+```json
+{"device":"laptop","peer":"desktop-ssh","resume_command":["et","{peer}","--command"]}
+```
+
+The picker replaces a standalone `{peer}` argument with the configured host and appends the remote shell command as one argument. If a wrapper already selects the host, use its name and command flag, for example `["et-desktop","--command"]`. Search and previews still use SSH.
+
 ## Data and scope
 
 The picker reads Claude Code transcripts under `~/.claude/projects` and Codex transcripts under `~/.codex/sessions`. It searches plain JSONL files and skips individual lines larger than 500,000 bytes during indexing. The index in `~/.cache/sessions` contains conversation text. Removing that directory clears the cache; the next search rebuilds it from the transcripts.
