@@ -16,7 +16,7 @@ One picker searches your Claude Code and Codex conversations across projects. Co
 
 - **A couple of words are enough.** If you wrote “accelerometer” and the assistant said “vibration” three replies later, the conversation matches. Search covers what you and the assistant said and skips tool output.
 - **Search from either Mac.** Each machine keeps its own index. The device column tells you where a result lives before you open it.
-- **Just browsing?** Run `sessions` on its own for recent conversations, newest first. Use `sessions --all` to include scripted runs.
+- **Just browsing?** Run `sessions` on its own for recent conversations, newest first. Browsing and search skip subagents and scripted runs, including `codex exec` and `claude -p`. Existing shortcuts using `--all` still work and show the same interactive sessions.
 
 Type to narrow the result list, use ↑/↓ to select, Ctrl-/ to toggle the preview, or Esc to exit.
 
@@ -31,7 +31,7 @@ mkdir -p ~/.local/bin
 ln -s "$PWD/sessions/sessions" ~/.local/bin/sessions
 ```
 
-Run these commands from the directory where you keep your checkouts. Put `~/.local/bin` on your PATH, or invoke `~/.local/bin/sessions` directly. Pull updates in the checkout. For a shorter command, add `alias ssa='sessions --all'` to your shell configuration.
+Run these commands from the directory where you keep your checkouts. Put `~/.local/bin` on your PATH, or invoke `~/.local/bin/sessions` directly. Pull updates in the checkout. For a shorter command, add `alias ssa='sessions'` to your shell configuration.
 
 ## Include a second Mac
 

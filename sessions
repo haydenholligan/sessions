@@ -3,7 +3,7 @@
 
   sessions              browse sessions, newest first; type to filter results
   sessions WORDS...     only sessions whose transcript contains every word (case-insensitive)
-  sessions --all        also show scripted runs (claude -p, codex exec, subagents)
+  sessions --all        same interactive sessions, kept for compatibility
 
 Keys: enter resumes, ctrl-/ toggles the preview. Configure an SSH peer to search a second Mac.
 """
@@ -111,7 +111,8 @@ def parse_claude(path):
                 if d.get("type") != "user" or d.get("isSidechain") or d.get("isMeta"):
                     continue
                 rec["cwd"] = rec["cwd"] or d.get("cwd")
-                rec["scripted"] = rec["scripted"] or d.get("entrypoint") == "sdk-cli"
+                rec["scripted"] = (rec["scripted"] or bool(d.get("agentId"))
+                                   or (d.get("entrypoint") or "").startswith("sdk-"))
                 rec["prompt"] = clean_prompt(text_of((d.get("message") or {}).get("content")))
     return rec
 
@@ -133,7 +134,8 @@ def parse_codex(path):
                 rec["id"] = p.get("id") or rec["id"]
                 rec["cwd"] = p.get("cwd") or rec["cwd"]
                 src = p.get("source")
-                rec["scripted"] = src == "exec" or isinstance(src, dict)
+                rec["scripted"] = (src in ("exec", "subagent") or isinstance(src, dict)
+                                   or p.get("thread_source") == "subagent")
             elif d.get("type") == "turn_context":
                 rec["cwd"] = rec["cwd"] or p.get("cwd")
             elif rec["prompt"] is None and p.get("type") in ("message", "user_message") \
@@ -162,7 +164,7 @@ def codex_thread_names():
     return names
 
 
-def list_local(include_scripted):
+def list_local():
     try:
         with open(CACHE) as f:
             cache = json.load(f)
@@ -175,7 +177,7 @@ def list_local(include_scripted):
             st = os.stat(path)
         except OSError:
             continue
-        key = [st.st_mtime, st.st_size]
+        key = [2, st.st_mtime, st.st_size]  # Reparse older records with the new agent checks.
         hit = cache.get(path)
         if hit and hit[0] == key:
             rec = hit[1]
@@ -185,7 +187,7 @@ def list_local(include_scripted):
             except OSError:
                 continue
         fresh[path] = [key, rec]
-        if not rec["prompt"] or not rec["id"] or (rec["scripted"] and not include_scripted):
+        if not rec["prompt"] or not rec["id"] or rec["scripted"]:
             continue
         title = rec["custom"] or names.get(rec["id"]) or rec["ai"] or rec["prompt"]
         rows.append({"machine": DEVICE, "agent": agent, "id": rec["id"], "cwd": rec["cwd"] or "",
@@ -281,8 +283,8 @@ def first_snippet(parts, terms):
     return fallback
 
 
-def search_local(words, include_scripted):
-    rows = list_local(include_scripted)
+def search_local(words):
+    rows = list_local()
     if not words or not rows:
         return rows
 
@@ -399,17 +401,17 @@ def remote(args):
     return ["ssh"] + SSH_OPTS + ["--", PEER, " ".join(shlex.quote(a) for a in args)]
 
 
-def gather(words, include_scripted):
+def gather(words):
     import subprocess
 
     if not PEER:
-        return search_local(words, include_scripted), []
-    args = [REMOTE_SELF, "--list-local"] + (["--all"] if include_scripted else []) + words
+        return search_local(words), []
+    args = [REMOTE_SELF, "--list-local"] + words
     with subprocess.Popen(remote(args), stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True) as proc:
         deadline = time.monotonic() + 60
         try:
-            mine = search_local(words, include_scripted)
+            mine = search_local(words)
             out, _ = proc.communicate(timeout=max(0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             proc.kill()
@@ -449,11 +451,10 @@ def main(argv):
         with open(argv[1]) as f:
             sys.stdout.write(picker_lines(json.load(f), int(os.environ["FZF_COLUMNS"])))
         return
-    include_scripted = "--all" in argv
     argv = [a for a in argv if a != "--all"]
     if argv[:1] == ["--list-local"]:
         words = argv[1:]
-        for r in search_local(words, include_scripted):
+        for r in search_local(words):
             print(json.dumps(r))
         return
     if argv[:1] == ["--preview"]:
@@ -467,7 +468,7 @@ def main(argv):
         return
 
     words = argv
-    mine, theirs = gather(words, include_scripted)
+    mine, theirs = gather(words)
     rows = sorted(mine + (theirs or []), key=lambda r: r["mtime"], reverse=True)
     if not rows:
         print("No sessions found%s." % (" containing " + " ".join(words) if words else ""), file=sys.stderr)
